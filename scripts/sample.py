@@ -88,12 +88,42 @@ def get_args():
     return p.parse_args()
 
 
-def load_vp_model(checkpoint: str, device) -> tuple[VPSDE, UNet]:
-    raise NotImplementedError("Fill in VPSDE and UNet loading.")
+def load_vp_model(
+    checkpoint: str, device, beta_min: float = 0.01, beta_max: float = 5.0, T: int = 1000
+) -> tuple[VPSDE, UNet]:
+    """Build the VP SDE and load the trained score UNet from a checkpoint."""
+    sde = VPSDE(beta_min=beta_min, beta_max=beta_max, T=T)
+    model = UNet(in_channels=1, base_channels=64).to(device)
+    model.load_state_dict(torch.load(checkpoint, map_location=device))
+    model.eval()
+    return sde, model
 
 
 def load_rf_model(checkpoint: str, device) -> tuple[RectifiedFlow, UNet]:
-    raise NotImplementedError("Fill in RectifiedFlow and UNet loading.")
+    """Build the rectified flow helper and load the trained velocity UNet."""
+    flow = RectifiedFlow()
+    model = UNet(in_channels=1, base_channels=64).to(device)
+    model.load_state_dict(torch.load(checkpoint, map_location=device))
+    model.eval()
+    return flow, model
+
+
+def save_labeled_rows(rows: list[torch.Tensor], labels: list[str], path: str, ncol: int = 8):
+    """Save several rows of samples as a labeled grid (one labeled row per method)."""
+    nrow = len(rows)
+    fig, axes = plt.subplots(nrow, 1, figsize=(ncol, 1.4 * nrow))
+    if nrow == 1:
+        axes = [axes]
+    for ax, samples, label in zip(axes, rows, labels):
+        grid = make_grid(samples[:ncol].clamp(-1, 1) * 0.5 + 0.5, nrow=ncol)
+        ax.imshow(grid.permute(1, 2, 0).cpu().numpy(), cmap="gray")
+        ax.set_ylabel(label, rotation=0, ha="right", va="center", fontsize=9)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    plt.tight_layout()
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {path}")
 
 
 def main():
@@ -104,21 +134,57 @@ def main():
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
     if args.method == "em":
-        # TODO (5.C.iii)
-        raise NotImplementedError
+        # Problem 5.C.iii — Euler-Maruyama samples from the VP score model.
+        ckpt = args.checkpoint or args.vp_checkpoint
+        sde, model = load_vp_model(ckpt, device, args.beta_min, args.beta_max, args.T)
+        samples = sde.euler_maruyama(model, shape, num_steps=args.num_steps, device=device)
+        save_grid(samples, args.out, title=f"EM samples ({args.num_steps} steps)")
 
     elif args.method == "pc":
-        # TODO (5.C.iv)
-        raise NotImplementedError
+        # Problem 5.C.iv — Predictor-Corrector samples (vary --n_corrector).
+        ckpt = args.checkpoint or args.vp_checkpoint
+        sde, model = load_vp_model(ckpt, device, args.beta_min, args.beta_max, args.T)
+        samples = sde.predictor_corrector(
+            model, shape, num_steps=args.num_steps,
+            n_corrector=args.n_corrector, snr=args.snr, device=device,
+        )
+        save_grid(samples, args.out,
+                  title=f"PC samples ({args.num_steps} steps, {args.n_corrector} corrector)")
 
     elif args.method == "rectflow":
-        # TODO (6.B / 6.C)
-        raise NotImplementedError
+        # Problems 6.B / 6.C — rectified flow Euler ODE sampler.
+        ckpt = args.checkpoint or args.rf_checkpoint
+        flow, model = load_rf_model(ckpt, device)
+        samples = flow.euler_sample(model, shape, num_steps=args.num_steps, device=device)
+        save_grid(samples, args.out, title=f"Rectified Flow ({args.num_steps} steps)")
 
     elif args.method == "all":
-        # TODO (6.D) — generate 8 fixed-seed samples from each method and
-        # arrange them in a 4×8 grid as specified in Problem 6.D.
-        raise NotImplementedError
+        # Problem 6.D — side-by-side qualitative grid.  All rows share the same
+        # initial noise / seed; only the method (and step count) varies.
+        n8 = (8, 1, 28, 28)
+        rows: list[torch.Tensor] = []
+        labels: list[str] = []
+
+        sde, vp_model = load_vp_model(args.vp_checkpoint, device, args.beta_min, args.beta_max, args.T)
+        torch.manual_seed(args.seed)
+        rows.append(sde.euler_maruyama(vp_model, n8, num_steps=1000, device=device))
+        labels.append("DDPM EM (1000 steps)")
+
+        flow, rf_model = load_rf_model(args.rf_checkpoint, device)
+        torch.manual_seed(args.seed)
+        rows.append(flow.euler_sample(rf_model, n8, num_steps=100, device=device))
+        labels.append("Rect. Flow (100 steps)")
+        torch.manual_seed(args.seed)
+        rows.append(flow.euler_sample(rf_model, n8, num_steps=1, device=device))
+        labels.append("Rect. Flow (1 step)")
+
+        if args.reflow_checkpoint:
+            _, reflow_model = load_rf_model(args.reflow_checkpoint, device)
+            torch.manual_seed(args.seed)
+            rows.append(flow.euler_sample(reflow_model, n8, num_steps=1, device=device))
+            labels.append("Reflow (1 step)")
+
+        save_labeled_rows(rows, labels, args.out, ncol=8)
 
 
 if __name__ == "__main__":

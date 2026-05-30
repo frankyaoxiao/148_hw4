@@ -48,9 +48,12 @@ class RectifiedFlow:
             (x_t, x0, vel): interpolated point, noise used, and regression
                             target velocity (x1 - x0), all shape (B, *).
         """
-        # TODO (6.A) — sample x0 ~ N(0,I), form x_t, compute vel
-        # Hint: broadcast t to match x1's spatial dimensions before multiplying.
-        raise NotImplementedError
+        x0 = torch.randn_like(x1)
+        # Broadcast t: (B,) -> (B, 1, 1, ...) to match x1's spatial dimensions.
+        t_b = t.reshape(t.shape[0], *([1] * (x1.dim() - 1)))
+        x_t = (1.0 - t_b) * x0 + t_b * x1
+        vel = x1 - x0
+        return x_t, x0, vel
 
     def loss(self, v_theta: nn.Module, x1: Tensor) -> Tensor:
         """Rectified Flow training loss (RF objective).
@@ -65,8 +68,10 @@ class RectifiedFlow:
         Returns:
             Scalar loss.
         """
-        # TODO (6.A)
-        raise NotImplementedError
+        t = torch.rand(x1.shape[0], device=x1.device)
+        x_t, _x0, vel = self.forward_process(x1, t)
+        pred = v_theta(x_t, t)
+        return F.mse_loss(pred, vel)
 
     # ------------------------------------------------------------------
     # 6.B  Euler ODE sampler
@@ -96,8 +101,16 @@ class RectifiedFlow:
         Returns:
             Generated samples X_1, shape (B, C, H, W).
         """
-        # TODO (6.B)
-        raise NotImplementedError
+        device = torch.device(device)
+        B = shape[0]
+        x = torch.randn(shape, device=device)  # X_0 ~ N(0, I)
+        dt = 1.0 / num_steps
+        for i in range(num_steps):
+            t_val = i * dt  # integrate forward from t=0 to t=1-dt
+            vec_t = torch.full((B,), t_val, device=device)
+            v = v_theta(x, vec_t)
+            x = x + v * dt
+        return x
 
     # ------------------------------------------------------------------
     # 6.C  Reflow  (data generation only — retraining uses loss() above)
@@ -130,5 +143,26 @@ class RectifiedFlow:
         Returns:
             (x0_all, x1_all): tensors of shape (n_pairs, C, H, W) on CPU.
         """
-        # TODO (6.C)
-        raise NotImplementedError
+        device = torch.device(device)
+        dt = 1.0 / num_steps
+        x0_chunks: list[Tensor] = []
+        x1_chunks: list[Tensor] = []
+
+        generated = 0
+        while generated < n_pairs:
+            b = min(batch_size, n_pairs - generated)
+            x0 = torch.randn((b, *image_shape), device=device)
+            # Integrate the ODE forward starting from *this* x0 (keep the pair).
+            x = x0.clone()
+            for i in range(num_steps):
+                t_val = i * dt
+                vec_t = torch.full((b,), t_val, device=device)
+                v = v_theta(x, vec_t)
+                x = x + v * dt
+            x0_chunks.append(x0.cpu())
+            x1_chunks.append(x.cpu())
+            generated += b
+
+        x0_all = torch.cat(x0_chunks, dim=0)
+        x1_all = torch.cat(x1_chunks, dim=0)
+        return x0_all, x1_all

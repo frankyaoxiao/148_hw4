@@ -12,6 +12,8 @@ are complete and should not be modified.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 from torch import Tensor
@@ -37,6 +39,15 @@ class VPSDE:
         self.T = T
 
     # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _broadcast(v: Tensor, x: Tensor) -> Tensor:
+        """Reshape a per-sample tensor v of shape (B,) so it broadcasts over x."""
+        return v.reshape(v.shape[0], *([1] * (x.dim() - 1)))
+
+    # ------------------------------------------------------------------
     # 5.A  Defining the VP SDE
     # ------------------------------------------------------------------
 
@@ -51,8 +62,7 @@ class VPSDE:
 
         Reference: Eq. (32) of Song21.
         """
-        # TODO (5.A.ii)
-        raise NotImplementedError
+        return self.beta_min + (self.beta_max - self.beta_min) * t
 
     def c(self, t: Tensor) -> Tensor:
         """c(t) = exp(-½ ∫_0^t β(s) ds) — the signal decay factor.
@@ -68,8 +78,8 @@ class VPSDE:
 
         Reference: Eq. (33) of Song21.
         """
-        # TODO (5.A.ii)
-        raise NotImplementedError
+        integral = self.beta_min * t + 0.5 * (self.beta_max - self.beta_min) * t**2
+        return torch.exp(-0.5 * integral)
 
     def sigma(self, t: Tensor) -> Tensor:
         """σ(t) = √(1 - c(t)²) — the noise standard deviation.
@@ -80,8 +90,8 @@ class VPSDE:
         Returns:
             σ(t), same shape as t.
         """
-        # TODO (5.A.iii)
-        raise NotImplementedError
+        c = self.c(t)
+        return torch.sqrt(torch.clamp(1.0 - c**2, min=0.0))
 
     def drift(self, x: Tensor, t: Tensor) -> Tensor:
         """Drift coefficient  f(x, t) = -½ β(t) x.
@@ -93,8 +103,8 @@ class VPSDE:
         Returns:
             Drift f(x, t), same shape as x.
         """
-        # TODO (5.A.i)
-        raise NotImplementedError
+        beta_t = self._broadcast(self.beta(t), x)
+        return -0.5 * beta_t * x
 
     def diffusion(self, t: Tensor) -> Tensor:
         """Diffusion coefficient  g(t) = √β(t).
@@ -105,8 +115,7 @@ class VPSDE:
         Returns:
             g(t), same shape as t.
         """
-        # TODO (5.A.i)
-        raise NotImplementedError
+        return torch.sqrt(self.beta(t))
 
     def marginal(self, x0: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
         """Sample from the forward marginal  q(x_t | x_0).
@@ -121,8 +130,11 @@ class VPSDE:
         Returns:
             (x_t, eps): noised sample and the noise used, both shape (B, *).
         """
-        # TODO (5.A.iii)
-        raise NotImplementedError
+        c_t = self._broadcast(self.c(t), x0)
+        sigma_t = self._broadcast(self.sigma(t), x0)
+        eps = torch.randn_like(x0)
+        x_t = c_t * x0 + sigma_t * eps
+        return x_t, eps
 
     # ------------------------------------------------------------------
     # 5.B  Samplers
@@ -153,10 +165,31 @@ class VPSDE:
             Generated samples, shape (B, C, H, W), values in [-1, 1].
         """
         num_steps = num_steps or self.T
-        # TODO (5.B.i) — implement the EM sampler
-        # Hint: time runs from t=1 down to t≈0 in steps of Δt = 1/num_steps.
-        #       At t=1, initialise x ~ N(0, σ(1)² I).
-        raise NotImplementedError
+        device = torch.device(device)
+        B = shape[0]
+        eps_t = 1e-3  # stop slightly above t=0 for numerical stability
+
+        # Time grid from t=1 down to t≈0; reverse-time step is negative.
+        timesteps = torch.linspace(1.0, eps_t, num_steps, device=device)
+        dt = -1.0 / num_steps
+
+        # Initialise at t=1:  x ~ N(0, σ(1)² I).
+        sigma1 = self.sigma(torch.ones(1, device=device))
+        x = torch.randn(shape, device=device) * sigma1
+        x_mean = x
+
+        for t_val in timesteps:
+            vec_t = torch.full((B,), float(t_val), device=device)
+            beta_t = self._broadcast(self.beta(vec_t), x)
+            score = score_model(x, vec_t)
+            # Reverse-SDE drift: f - g² ∇log p = -½βx - β·score   (g² = β)
+            drift = -0.5 * beta_t * x - beta_t * score
+            diffusion = torch.sqrt(beta_t)
+            x_mean = x + drift * dt
+            x = x_mean + diffusion * math.sqrt(-dt) * torch.randn_like(x)
+
+        # Final "denoising" step: return the mean (no injected noise).
+        return x_mean
 
     @torch.no_grad()
     def predictor_corrector(
@@ -185,8 +218,39 @@ class VPSDE:
             Generated samples, shape (B, C, H, W), values in [-1, 1].
         """
         num_steps = num_steps or self.T
-        # TODO (5.B.ii)
-        raise NotImplementedError
+        device = torch.device(device)
+        B = shape[0]
+        eps_t = 1e-3
+
+        timesteps = torch.linspace(1.0, eps_t, num_steps, device=device)
+        dt = -1.0 / num_steps
+
+        sigma1 = self.sigma(torch.ones(1, device=device))
+        x = torch.randn(shape, device=device) * sigma1
+        x_mean = x
+
+        for t_val in timesteps:
+            vec_t = torch.full((B,), float(t_val), device=device)
+
+            # --- Corrector: n_corrector steps of (annealed) Langevin dynamics ---
+            for _ in range(n_corrector):
+                grad = score_model(x, vec_t)
+                noise = torch.randn_like(x)
+                grad_norm = grad.reshape(B, -1).norm(dim=-1).mean()
+                noise_norm = noise.reshape(B, -1).norm(dim=-1).mean()
+                # Langevin step size (Song21 Alg. 5), alpha=1 for continuous VP.
+                step_size = 2.0 * (snr * noise_norm / grad_norm) ** 2
+                x = x + step_size * grad + torch.sqrt(2.0 * step_size) * noise
+
+            # --- Predictor: one Euler-Maruyama reverse-SDE step ---
+            beta_t = self._broadcast(self.beta(vec_t), x)
+            score = score_model(x, vec_t)
+            drift = -0.5 * beta_t * x - beta_t * score
+            diffusion = torch.sqrt(beta_t)
+            x_mean = x + drift * dt
+            x = x_mean + diffusion * math.sqrt(-dt) * torch.randn_like(x)
+
+        return x_mean
 
     # ------------------------------------------------------------------
     # 5.D  Inverse problems (EC)
@@ -223,5 +287,38 @@ class VPSDE:
             Reconstructed images, shape (B, C, H, W).
         """
         num_steps = num_steps or self.T
-        # TODO (EC 5.D)
-        raise NotImplementedError
+        device = torch.device(device)
+        corrupted = corrupted.to(device)
+        mask = mask.to(device)
+        B = corrupted.shape[0]
+        eps_t = 1e-3
+
+        timesteps = torch.linspace(1.0, eps_t, num_steps, device=device)
+        dt = -1.0 / num_steps
+
+        sigma1 = self.sigma(torch.ones(1, device=device))
+        x = torch.randn_like(corrupted) * sigma1
+        x_mean = x
+
+        for t_val in timesteps:
+            vec_t = torch.full((B,), float(t_val), device=device)
+            c_t = self._broadcast(self.c(vec_t), corrupted)
+            sigma_t = self._broadcast(self.sigma(vec_t), corrupted)
+
+            # Forward-diffuse the *known* pixels to the current time t.
+            known = c_t * corrupted + sigma_t * torch.randn_like(corrupted)
+            known_mean = c_t * corrupted
+
+            # Predictor EM step on the full image.
+            beta_t = self._broadcast(self.beta(vec_t), x)
+            score = score_model(x, vec_t)
+            drift = -0.5 * beta_t * x - beta_t * score
+            diffusion = torch.sqrt(beta_t)
+            x_mean_gen = x + drift * dt
+            x_gen = x_mean_gen + diffusion * math.sqrt(-dt) * torch.randn_like(x)
+
+            # Condition on observations: keep known pixels, generate the rest.
+            x = mask * known + (1.0 - mask) * x_gen
+            x_mean = mask * known_mean + (1.0 - mask) * x_mean_gen
+
+        return x_mean

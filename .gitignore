@@ -1,1 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environment
+.venv/
+
+# Environment files
+.env
+.env.*
+
+# OS
 .DS_Store
+
+# Datasets (auto-downloaded by torchvision)
+data/*
+!data/README.md
+
+# Training outputs and model checkpoints
+runs/
+
+# Part 7: cloned OpenAI guided-diffusion repo + ~2GB model weights
+guided-diffusion/
+
+# Assignment handout (not source)
+EE_CS_148B_HW4.pdf
+
+# Writeup + generated figures (regenerable)
+deliverables/

@@ -67,10 +67,25 @@ def score_loss(sde: VPSDE, model: torch.nn.Module, x0: torch.Tensor, device) -> 
     Returns:
         Scalar loss.
     """
-    # TODO (5.A.iii / 5.B setup) — implement the DSM loss.
-    # Hint: sample t ~ Uniform(0,1), call sde.marginal(), call model(x_t, t),
-    #       and compute the weighted MSE as in Song21 Eq. (7).
-    raise NotImplementedError
+    # Denoising score matching with the σ²(t) likelihood weighting (Song21 Eq. 7).
+    #
+    # The forward marginal is  x_t = c(t) x0 + σ(t) ε,  so the true conditional
+    # score is  ∇ log q(x_t|x0) = -(x_t - c(t)x0) / σ(t)² = -ε / σ(t).
+    # The network s_θ regresses this score; weighting the loss by λ(t)=σ(t)²
+    # turns the objective into the numerically well-behaved form
+    #     ‖σ(t) s_θ(x_t,t) + ε‖² ,
+    # which is exactly the noise-prediction target up to the σ factor.
+    B = x0.size(0)
+    eps_t = 1e-5  # keep t away from 0 so σ(t) > 0
+    t = torch.rand(B, device=device) * (1.0 - eps_t) + eps_t
+
+    x_t, noise = sde.marginal(x0, t)
+    score = model(x_t, t)
+    sigma_t = sde.sigma(t).view(-1, *([1] * (x0.dim() - 1)))
+
+    # sum over pixels, mean over the batch
+    losses = (sigma_t * score + noise) ** 2
+    return losses.reshape(B, -1).sum(dim=-1).mean()
 
 
 def main():

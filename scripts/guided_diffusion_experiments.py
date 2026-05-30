@@ -68,8 +68,9 @@ def plot_unconditional(npz_path: str, out: str = "7_1_unconditional.png"):
         npz_path: Path to .npz from guided-diffusion unconditional sampler.
         out:      Output path for the 256×2048 figure.
     """
-    # TODO (7.1) — load samples, select 8, call plot_grid
-    raise NotImplementedError
+    images = load_npz_samples(npz_path)
+    plot_grid(images[:8], ncols=8, out=out, title="7.1 — Unconditional 256×256")
+    return out
 
 
 # ------------------------------------------------------------------
@@ -87,8 +88,15 @@ def plot_progressive(
                            (first = pure noise, last = final image).
         out:               Output path for the 256×2048 figure.
     """
-    # TODO (7.2) — load one image from each npz, arrange as a timeline
-    raise NotImplementedError
+    if len(intermediate_npzs) == 1:
+        # A single npz that already stores the 8 timeline frames.
+        frames = load_npz_samples(intermediate_npzs[0])[:8]
+    else:
+        # One image per npz, ordered from pure noise (t=T) to final image (t=0).
+        frames = np.stack([load_npz_samples(p)[0] for p in intermediate_npzs], axis=0)
+    plot_grid(frames, ncols=len(frames), out=out,
+              title="7.2 — Progressive generation (noise → image)")
+    return out
 
 
 # ------------------------------------------------------------------
@@ -102,8 +110,10 @@ def plot_noise_interpolation(npz_path: str, out: str = "7_3_interpolation.png"):
         npz_path: .npz from guided-diffusion run with interpolated noises.
         out:      Output path for the 256×2048 figure.
     """
-    # TODO (7.3)
-    raise NotImplementedError
+    images = load_npz_samples(npz_path)
+    plot_grid(images[:8], ncols=8, out=out,
+              title="7.3 — Noise interpolation  z_i = (1 - i/7) z_0 + (i/7) z_7")
+    return out
 
 
 # ------------------------------------------------------------------
@@ -118,8 +128,13 @@ def plot_conditional(npz_path: str, class_labels: list[int], out: str = "7_4_con
         class_labels: List of 8 ImageNet class IDs used (for the title).
         out:          Output path.
     """
-    # TODO (7.4)
-    raise NotImplementedError
+    images = load_npz_samples(npz_path)[:8]
+    label_str = ", ".join(str(c) for c in class_labels) if class_labels else ""
+    title = "7.4 — Class-conditional 256×256"
+    if label_str:
+        title += f"  (classes: {label_str})"
+    plot_grid(images, ncols=8, out=out, title=title)
+    return out
 
 
 # ------------------------------------------------------------------
@@ -138,8 +153,24 @@ def plot_classifier_scale_sweep(
         scale_values: List of 8 classifier_scale values (monotonically increasing).
         out:          Output path for the 512×2048 figure.
     """
-    # TODO (7.5)
-    raise NotImplementedError
+    ncols = len(npz_paths)
+    # Two images per scale value -> 2 rows, ncols columns.
+    fig, axes = plt.subplots(2, ncols, figsize=(ncols * 2, 4))
+    for col, npz_path in enumerate(npz_paths):
+        imgs = load_npz_samples(npz_path)  # expect >= 2 images per file
+        for row in range(2):
+            ax = axes[row, col]
+            ax.imshow(imgs[row])
+            ax.axis("off")
+            if row == 0:
+                label = f"{scale_values[col]:g}" if col < len(scale_values) else f"col {col}"
+                ax.set_title(f"scale={label}", fontsize=9)
+    fig.suptitle("7.5 — Classifier scale sweep (increasing →)")
+    plt.tight_layout()
+    plt.savefig(out, dpi=100, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {out}")
+    return out
 
 
 if __name__ == "__main__":

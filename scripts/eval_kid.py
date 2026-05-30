@@ -74,14 +74,131 @@ def compute_kid(generated_dir: str, real_dir: str) -> dict:
     return metrics
 
 
+@torch.no_grad()
+def ddim_sample(sde: VPSDE, model, shape, num_steps: int, device) -> torch.Tensor:
+    """Deterministic probability-flow ODE sampler for the VP model (DDIM-style).
+
+    The VP probability-flow ODE is
+        dx = [f(x,t) - ½ g(t)² ∇log p_t(x)] dt = [-½ β(t) x - ½ β(t) s_θ(x,t)] dt,
+    integrated deterministically from t=1 down to t≈0 (no injected noise).
+    """
+    B = shape[0]
+    eps_t = 1e-3
+    timesteps = torch.linspace(1.0, eps_t, num_steps, device=device)
+    dt = -1.0 / num_steps
+    x = torch.randn(shape, device=device) * sde.sigma(torch.ones(1, device=device))
+    for t_val in timesteps:
+        vec_t = torch.full((B,), float(t_val), device=device)
+        beta_t = sde._broadcast(sde.beta(vec_t), x)
+        score = model(x, vec_t)
+        drift = -0.5 * beta_t * x - 0.5 * beta_t * score
+        x = x + drift * dt
+    return x
+
+
+@torch.no_grad()
+def generate_samples(method, num_steps, n, batch, device, sde, vp_model, flow, rf_model):
+    """Generate `n` samples with the requested method/step count, batched."""
+    chunks = []
+    done = 0
+    while done < n:
+        b = min(batch, n - done)
+        sh = (b, 1, 28, 28)
+        if method == "rectflow":
+            s = flow.euler_sample(rf_model, sh, num_steps=num_steps, device=device)
+        elif method == "ddim":
+            s = ddim_sample(sde, vp_model, sh, num_steps, device)
+        elif method == "em":
+            s = sde.euler_maruyama(vp_model, sh, num_steps=num_steps, device=device)
+        else:
+            raise ValueError(f"unknown method {method}")
+        chunks.append(s.cpu())
+        done += b
+    return torch.cat(chunks, dim=0)
+
+
+def save_real_images(n: int, directory: str):
+    """Save `n` FashionMNIST test images (mapped to [0,1]) as PNGs."""
+    tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.5,), (0.5,))])
+    ds = datasets.FashionMNIST("data", train=False, download=True, transform=tf)
+    os.makedirs(directory, exist_ok=True)
+    for i in range(min(n, len(ds))):
+        img, _ = ds[i]
+        save_image(img.clamp(-1, 1) * 0.5 + 0.5, os.path.join(directory, f"{i:05d}.png"))
+
+
 def main():
     args = get_args()
     device = torch.device(args.device)
 
-    # TODO (6.B) — load VP and RF models, loop over METHODS × STEP_COUNTS,
-    # generate n_samples for each, compute KID via torch-fidelity, and print
-    # a formatted table.
-    raise NotImplementedError
+    sde, vp_model = (
+        VPSDE(beta_min=args.beta_min, beta_max=args.beta_max, T=args.T),
+        UNet(in_channels=1, base_channels=64).to(device),
+    )
+    vp_model.load_state_dict(torch.load(args.vp_checkpoint, map_location=device))
+    vp_model.eval()
+
+    flow = RectifiedFlow()
+    rf_model = UNet(in_channels=1, base_channels=64).to(device)
+    rf_model.load_state_dict(torch.load(args.rf_checkpoint, map_location=device))
+    rf_model.eval()
+
+    tmp_root = tempfile.mkdtemp(prefix="kid_eval_")
+    real_dir = os.path.join(tmp_root, "real")
+    print(f"Saving {args.n_samples} real FashionMNIST images -> {real_dir}")
+    save_real_images(args.n_samples, real_dir)
+
+    # (method, steps) -> {"kid_mean":..., "kid_std":..., "fid":...}
+    results: dict[tuple[str, int], dict] = {}
+    for method in METHODS:
+        for steps in STEP_COUNTS:
+            # DDPM EM is only reported as the 1000-step baseline.
+            if method == "em" and steps != 1000:
+                continue
+            print(f"[{method:9s} | {steps:4d} steps] generating {args.n_samples} samples ...")
+            samples = generate_samples(
+                method, steps, args.n_samples, batch=128, device=device,
+                sde=sde, vp_model=vp_model, flow=flow, rf_model=rf_model,
+            )
+            gen_dir = os.path.join(tmp_root, f"{method}_{steps}")
+            save_samples_to_dir(samples, gen_dir)
+            metrics = torch_fidelity.calculate_metrics(
+                input1=gen_dir, input2=real_dir,
+                kid=True, fid=True,
+                kid_subset_size=min(1000, args.n_samples),
+                verbose=False,
+            )
+            kid_mean = metrics.get("kernel_inception_distance_mean", float("nan"))
+            kid_std = metrics.get("kernel_inception_distance_std", float("nan"))
+            fid = metrics.get("frechet_inception_distance", float("nan"))
+            results[(method, steps)] = {"kid_mean": kid_mean, "kid_std": kid_std, "fid": fid}
+            print(f"    KID = {kid_mean:.4f} ± {kid_std:.4f}   FID = {fid:.2f}")
+
+    # ---- Markdown table (KID mean ± std ×1000 for readability) ----
+    def cell(method, steps):
+        r = results.get((method, steps))
+        if r is None:
+            return "—"
+        return f"{r['kid_mean']*1e3:.2f} ± {r['kid_std']*1e3:.2f}"
+
+    print("\n### KID ×10³  (mean ± std, lower is better)\n")
+    print("| Steps | Flow Matching | DDIM | DDPM EM |")
+    print("|------:|:-------------:|:----:|:-------:|")
+    for steps in STEP_COUNTS:
+        em_cell = cell("em", steps) if steps == 1000 else "—"
+        print(f"| {steps} | {cell('rectflow', steps)} | {cell('ddim', steps)} | {em_cell} |")
+
+    print("\n### FID  (lower is better)\n")
+    print("| Steps | Flow Matching | DDIM | DDPM EM |")
+    print("|------:|:-------------:|:----:|:-------:|")
+    for steps in STEP_COUNTS:
+        def fcell(m, s):
+            r = results.get((m, s))
+            return f"{r['fid']:.2f}" if r else "—"
+        em_cell = fcell("em", steps) if steps == 1000 else "—"
+        print(f"| {steps} | {fcell('rectflow', steps)} | {fcell('ddim', steps)} | {em_cell} |")
+
+    print(f"\nDone. (scratch dir: {tmp_root})")
 
 
 if __name__ == "__main__":
